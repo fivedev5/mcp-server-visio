@@ -196,6 +196,8 @@ def connect_shapes(
 ) -> str:
     """
     Connect two shapes with a styled connector line.
+    The connector is glued to a new connection point on each shape, where the line leaves that shape's
+    outline (never to the shape's centre). This is the default for Visio schematics.
     Automatically applies style-guide rules: filled triangle arrowheads,
     1 pt line weight, 0.15 in rounding, 7 pt label font.
 

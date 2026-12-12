@@ -89,7 +89,7 @@ To persist across sessions, add to `~/.copilot/config.json`:
 | `remove_shape` | Remove a shape by ID |
 | `modify_shape` | Change text, position, size, or color |
 | `list_shapes` | List all shapes on the active page |
-| `connect_shapes` | Connect two shapes with styled connectors |
+| `connect_shapes` | Connect two shapes with styled connectors, glued to connection points created on both shapes where the line leaves them |
 | `remove_connection` | Remove a connector |
 | `add_container` | Add a grouping boundary rectangle |
 | `add_tier_band` | Add a full-width horizontal tier band |

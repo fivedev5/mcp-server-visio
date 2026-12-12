@@ -5,6 +5,7 @@ All styling follows STYLE_GUIDE.md conventions automatically.
 """
 
 import json
+import math
 import win32com.client
 import os
 import pythoncom
@@ -604,6 +605,67 @@ class VisioClient:
 
     # ── Connections ───────────────────────────────────────────
 
+    # Schematic rule (docs/knowledge/visio-master-document.md, "Connections in schematics"): a connector is glued
+    # to a connection point created on each shape where the line leaves its outline, never to the shape's centre.
+
+    VIS_SECTION_CONNECTION_PTS = 7  # visSectionConnectionPts
+    VIS_ROW_LAST = -1               # visRowLast
+    VIS_TAG_DEFAULT = 0             # visTagDefault
+
+    @staticmethod
+    def _shape_frame(shape) -> dict:
+        """Pin, pin offset, size and angle of a shape, in inches and radians."""
+        def v(name: str) -> float:
+            return float(shape.Cells(name).ResultIU)
+        return {"pinx": v("PinX"), "piny": v("PinY"), "locx": v("LocPinX"), "locy": v("LocPinY"),
+                "w": v("Width"), "h": v("Height"), "ang": v("Angle")}
+
+    @staticmethod
+    def _to_page(f: dict, lx: float, ly: float) -> tuple[float, float]:
+        """Shape-local point (origin at the bottom-left corner, unrotated) to page coordinates."""
+        dx, dy = lx - f["locx"], ly - f["locy"]
+        c, s = math.cos(f["ang"]), math.sin(f["ang"])
+        return f["pinx"] + dx * c - dy * s, f["piny"] + dx * s + dy * c
+
+    @staticmethod
+    def _touch_point(f: dict, tx: float, ty: float) -> tuple[float, float, int, int]:
+        """Where the line from the shape's centre towards (tx, ty) leaves its outline.
+        Returns the shape-local point there and the outward normal (DirX, DirY)."""
+        w, h = f["w"], f["h"]
+        cx, cy = VisioClient._to_page(f, w / 2, h / 2)
+        dx, dy = tx - cx, ty - cy
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            raise ValueError("Connected shapes overlap: their centres coincide.")
+        c, s = math.cos(-f["ang"]), math.sin(-f["ang"])
+        ldx, ldy = dx * c - dy * s, dx * s + dy * c  # direction in the shape's own frame
+        t_x = (w / 2) / abs(ldx) if abs(ldx) > 1e-12 else math.inf
+        t_y = (h / 2) / abs(ldy) if abs(ldy) > 1e-12 else math.inf
+        t = min(t_x, t_y)
+        lx, ly = w / 2 + ldx * t, h / 2 + ldy * t
+        if t_x < t_y:
+            return lx, ly, (1 if ldx > 0 else -1), 0
+        return lx, ly, 0, (1 if ldy > 0 else -1)
+
+    def _add_connection_point(self, shape, lx: float, ly: float, dir_x: int, dir_y: int) -> int:
+        """Add a connection point to the shape. Returns its number n (cells Connections.X<n>, Connections.Y<n>)."""
+        count = 0
+        while shape.CellExists(f"Connections.X{count + 1}", 0):
+            count += 1
+        shape.AddRow(self.VIS_SECTION_CONNECTION_PTS, self.VIS_ROW_LAST, self.VIS_TAG_DEFAULT)  # creates the section if needed
+        n = count + 1
+        shape.Cells(f"Connections.X{n}").FormulaU = f"{lx:.6f} in"
+        shape.Cells(f"Connections.Y{n}").FormulaU = f"{ly:.6f} in"
+        # DirX/DirY have no row number in their names: address them by section, row (0-based), cell index (2, 3)
+        shape.CellsSRC(self.VIS_SECTION_CONNECTION_PTS, n - 1, 2).FormulaU = str(dir_x)
+        shape.CellsSRC(self.VIS_SECTION_CONNECTION_PTS, n - 1, 3).FormulaU = str(dir_y)
+        return n
+
+    @staticmethod
+    def _glue_end(connector, end: str, shape, n: int) -> None:
+        """Glue the Begin or End of a connector to connection point n of the shape."""
+        connector.Cells(f"{end}X").GlueTo(shape.Cells(f"Connections.X{n}"))
+        connector.Cells(f"{end}Y").GlueTo(shape.Cells(f"Connections.Y{n}"))
+
     def connect_shapes(
         self,
         from_shape_id: int,
@@ -615,6 +677,9 @@ class VisioClient:
     ) -> dict:
         """
         Connect two shapes with a styled connector per STYLE_GUIDE.md.
+
+        Schematic rule: the connector is glued to a new connection point on each shape, placed where the
+        line leaves that shape's outline (not to the shape's centre). See docs/knowledge/visio-master-document.md.
 
         Args:
             from_shape_id: Source shape ID
@@ -641,11 +706,22 @@ class VisioClient:
         if not to_shape:
             raise ValueError(f"Target shape ID {to_shape_id} not found.")
 
-        connector = page.Drop(self.app.ConnectorToolDataObject, 0, 0)
+        if from_shape.ID == to_shape.ID:
+            raise ValueError("Source and target are the same shape.")
 
-        # Glue begin to source, end to target
-        connector.Cells("BeginX").GlueTo(from_shape.Cells("PinX"))
-        connector.Cells("EndX").GlueTo(to_shape.Cells("PinX"))
+        # Geometry first (no writes yet), then one connection point per shape where the line leaves it
+        f_from = self._shape_frame(from_shape)
+        f_to = self._shape_frame(to_shape)
+        from_cx, from_cy = self._to_page(f_from, f_from["w"] / 2, f_from["h"] / 2)
+        to_cx, to_cy = self._to_page(f_to, f_to["w"] / 2, f_to["h"] / 2)
+        hit_from = self._touch_point(f_from, to_cx, to_cy)
+        hit_to = self._touch_point(f_to, from_cx, from_cy)
+        n_from = self._add_connection_point(from_shape, *hit_from)
+        n_to = self._add_connection_point(to_shape, *hit_to)
+
+        connector = page.Drop(self.app.ConnectorToolDataObject, 0, 0)
+        self._glue_end(connector, "Begin", from_shape, n_from)
+        self._glue_end(connector, "End", to_shape, n_to)
 
         # Routing style
         style_map = {
@@ -700,6 +776,8 @@ class VisioClient:
             "from": from_shape_id,
             "to": to_shape_id,
             "label": label,
+            "from_point": n_from,
+            "to_point": n_to,
         }
 
     def remove_connection(self, connector_id: int) -> str:
